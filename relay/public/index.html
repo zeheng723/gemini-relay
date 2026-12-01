@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#1a73e8">
+<link rel="manifest" href="/manifest.json">
+<title>问一问</title>
+<style>
+  body{margin:0;font:20px/1.65 system-ui,-apple-system,"PingFang SC","Microsoft YaHei";background:#f6f7f9;color:#111}
+  header{padding:12px 16px;background:#fff;border-bottom:1px solid #e3e3e3;display:flex;align-items:center;justify-content:space-between}
+  header b{font-size:22px}
+  #new{font-size:16px;padding:6px 14px;background:#eef1f5;color:#333;border-radius:10px}
+  #log{padding:16px;display:flex;flex-direction:column;gap:14px;padding-bottom:110px}
+  .msg{padding:14px 16px;border-radius:14px;max-width:92%;white-space:pre-wrap;word-break:break-word}
+  .me{background:#1a73e8;color:#fff;align-self:flex-end}
+  .ai{background:#fff;border:1px solid #e3e3e3}
+  #bar{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #e3e3e3;padding:10px;display:flex;gap:8px}
+  #q{flex:1;font-size:20px;padding:12px;border:1px solid #ccc;border-radius:12px;resize:none;height:56px;font-family:inherit}
+  button{font-size:20px;padding:0 18px;border:0;border-radius:12px;background:#1a73e8;color:#fff;font-family:inherit}
+  button:disabled{opacity:.5}
+  #mic{background:#eee;color:#111;padding:0 14px}
+  #err{display:none;background:#ffecec;color:#a00;padding:12px 16px;font-size:17px}
+</style>
+</head>
+<body>
+<header>
+  <b>问一问</b>
+  <button id="new" type="button">新对话</button>
+</header>
+<div id="err"></div>
+<div id="log"></div>
+<div id="bar">
+  <textarea id="q" placeholder="说句话，或点话筒"></textarea>
+  <button id="mic">🎤</button>
+  <button id="send">发送</button>
+</div>
+<script>
+const log=document.getElementById('log'), errBox=document.getElementById('err');
+const q=document.getElementById('q'), sendBtn=document.getElementById('send'), mic=document.getElementById('mic');
+let token=localStorage.getItem('token')||prompt('请输入访问口令');
+localStorage.setItem('token',token);
+let busy=false;
+let history=[];   // 这轮对话的上下文，发给后端拼进 contents
+
+const showErr=m=>{errBox.textContent=m;errBox.style.display='block';};
+const clearErr=()=>{errBox.style.display='none';};
+function bubble(cls,text){const d=document.createElement('div');d.className='msg '+cls;d.textContent=text;log.appendChild(d);d.scrollIntoView({block:'end'});return d;}
+
+document.getElementById('new').onclick=()=>{
+  if(busy)return;
+  history=[]; log.innerHTML=''; clearErr(); q.focus();
+  // 浏览器中继模式下，网页那边也要开一段新对话；API 模式没这个接口，失败就算了
+  fetch('/api/new',{method:'POST',headers:{'x-relay-token':token}}).catch(()=>{});
+};
+
+async function ask(){
+  const text=q.value.trim();
+  if(!text||busy)return;
+  clearErr(); q.value='';
+  bubble('me',text);
+  const ai=bubble('ai','正在想…');
+  busy=true; sendBtn.disabled=true;
+  let got=false;
+
+  try{
+    const res=await fetch('/api/chat',{
+      method:'POST',
+      headers:{'Content-Type':'application/json','x-relay-token':token},
+      body:JSON.stringify({text, history})
+    });
+    if(!res.ok)throw new Error(res.status===401?'口令不对，请联系家人重设':'服务出错（'+res.status+'）');
+
+    const reader=res.body.getReader(), dec=new TextDecoder();
+    let buf='';
+    while(true){
+      const {value,done}=await reader.read();
+      if(done)break;
+      buf+=dec.decode(value,{stream:true});
+      const parts=buf.split('\n\n'); buf=parts.pop();
+      for(const p of parts){
+        const ev=/event: (.*)/.exec(p), dt=/data: (.*)/.exec(p);
+        if(!ev||!dt)continue;
+        const data=JSON.parse(dt[1]);
+        if(ev[1]==='status'&&data.state==='queued')ai.textContent='稍等一下…';
+        else if(ev[1]==='delta'){
+          if(!got){ai.textContent='';got=true;}
+          ai.textContent+=data.text;
+          ai.scrollIntoView({block:'end'});
+        }
+        else if(ev[1]==='error'){
+          const m = data.message==='BROWSER_NOT_READY'
+            ? '网页那边掉登录了，需要重新登录一次'
+            : '出错了，稍后再试';
+          showErr(m); console.error(data.message);
+        }
+      }
+    }
+
+    if(!got){
+      ai.textContent='（这次没有回答，请再问一次）';
+    }else{
+      history.push({role:'user',text});
+      history.push({role:'assistant',text:ai.textContent});
+      if(history.length>20)history=history.slice(-20);
+    }
+  }catch(e){
+    showErr(e.message); if(ai.textContent==='正在想…')ai.remove();
+  }finally{busy=false;sendBtn.disabled=false;}
+}
+
+sendBtn.onclick=ask;
+q.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask();}});
+
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+if(!SR){mic.style.display='none';}
+else{
+  let rec=null;
+  mic.onclick=()=>{
+    if(rec){rec.stop();return;}
+    rec=new SR(); rec.lang='zh-CN'; rec.interimResults=true; rec.continuous=false;
+    rec.onresult=e=>{let t='';for(const r of e.results)t+=r[0].transcript;q.value=t;};
+    rec.onend=()=>{rec=null;mic.textContent='🎤';};
+    rec.onerror=()=>showErr('语音识别失败，可以用键盘上的语音键说话');
+    mic.textContent='听…'; rec.start();
+  };
+}
+</script>
+</body>
+</html>
